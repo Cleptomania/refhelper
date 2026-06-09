@@ -50,6 +50,21 @@ Built in Rust (2024 edition) with **wgpu** (rendering), **winit** (windowing), a
 cargo run --release
 ```
 
+### Windowing backend (Linux/BSD)
+
+By default winit auto-detects the backend (Wayland when available, else X11).
+winit's **Wayland** backend has no drag-and-drop, so to drag image **files** in
+from a file manager, force the **X11** backend (works under XWayland too):
+
+```sh
+REFHELPER_BACKEND=x11 cargo run --release
+```
+
+`REFHELPER_BACKEND=wayland` forces Wayland; an unset/unknown value uses
+auto-detection. If a forced backend is unavailable, it falls back to auto.
+(Dragging an image straight from a web page still isn't possible on any backend
+— the OS only hands winit file paths, not URLs; use Copy Image / paste a URL.)
+
 ## Architecture
 
 | Module | Responsibility |

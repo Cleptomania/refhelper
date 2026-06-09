@@ -20,10 +20,56 @@ fn main() -> Result<()> {
     )
     .init();
 
-    let event_loop = EventLoop::new()?;
+    let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = app::App::default();
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Build the event loop, honouring `REFHELPER_BACKEND` on Linux/BSD.
+///
+/// By default winit auto-detects the windowing backend (Wayland when available,
+/// else X11). Set `REFHELPER_BACKEND=x11` to force the X11 backend — useful
+/// because winit's Wayland backend has no drag-and-drop, whereas X11 (incl.
+/// XWayland) delivers file drops. `REFHELPER_BACKEND=wayland` forces Wayland.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn build_event_loop() -> Result<EventLoop<()>> {
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+    use winit::platform::x11::EventLoopBuilderExtX11;
+
+    let backend = std::env::var("REFHELPER_BACKEND").unwrap_or_default().to_ascii_lowercase();
+    let mut builder = EventLoop::builder();
+    let forced = match backend.as_str() {
+        "x11" => {
+            log::info!("REFHELPER_BACKEND=x11: forcing the X11 backend");
+            builder.with_x11();
+            true
+        }
+        "wayland" => {
+            log::info!("REFHELPER_BACKEND=wayland: forcing the Wayland backend");
+            builder.with_wayland();
+            true
+        }
+        "" => false,
+        other => {
+            log::warn!("unknown REFHELPER_BACKEND='{other}'; using auto-detection");
+            false
+        }
+    };
+
+    match builder.build() {
+        Ok(event_loop) => Ok(event_loop),
+        Err(e) if forced => {
+            log::warn!("forced backend unavailable ({e}); falling back to auto-detection");
+            Ok(EventLoop::builder().build()?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn build_event_loop() -> Result<EventLoop<()>> {
+    Ok(EventLoop::builder().build()?)
 }
