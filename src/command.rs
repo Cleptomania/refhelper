@@ -15,6 +15,11 @@ pub enum Command {
     Remove { index: usize, item: Item, blob: Option<ImageBlob> },
     /// Change an item's position/size (move or resize).
     Transform { id: Uuid, before: Rect4, after: Rect4 },
+    /// Reorder the whole draw order to a new arrangement of item ids (z-ordering,
+    /// e.g. bring-to-front / send-to-back, which may move several items at once).
+    SetOrder { before: Vec<Uuid>, after: Vec<Uuid> },
+    /// Several commands applied as a single undo step (group move/resize/delete).
+    Batch(Vec<Command>),
     /// Change a text item's contents.
     SetText { id: Uuid, before: String, after: String },
     /// Change a text item's style (font size / color / background).
@@ -49,6 +54,25 @@ impl Command {
                     item.h = target[3];
                 }
             }
+            Command::SetOrder { before, after } => {
+                let order = if matches!(rect, ApplyDir::Forward) { after } else { before };
+                set_order(doc, order);
+            }
+            Command::Batch(cmds) => match rect {
+                // Forward: apply in order. Backward: undo in reverse order so the
+                // document is restored exactly (important when child commands'
+                // indices depend on one another, e.g. a multi-item delete).
+                ApplyDir::Forward => {
+                    for cmd in cmds {
+                        cmd.apply(doc, ApplyDir::Forward);
+                    }
+                }
+                ApplyDir::Backward => {
+                    for cmd in cmds.iter().rev() {
+                        cmd.apply(doc, ApplyDir::Backward);
+                    }
+                }
+            },
             Command::SetText { id, before, after } => {
                 let target = if matches!(rect, ApplyDir::Forward) { after } else { before };
                 if let Some(item) = doc.item_mut(*id) {
@@ -84,6 +108,13 @@ fn insert(doc: &mut Document, index: usize, item: Item, blob: Option<ImageBlob>)
     if let Some(b) = blob {
         doc.blobs.insert(id, b);
     }
+}
+
+/// Rearrange `doc.items` so they follow the order of ids in `order`. Items whose
+/// id is absent from `order` keep their relative position at the end (stable).
+fn set_order(doc: &mut Document, order: &[Uuid]) {
+    doc.items
+        .sort_by_key(|it| order.iter().position(|id| *id == it.id).unwrap_or(usize::MAX));
 }
 
 fn remove_at(doc: &mut Document, index: usize) {
@@ -192,6 +223,56 @@ mod tests {
         stack.redo(&mut doc);
         let it = doc.item(id).unwrap();
         assert_eq!([it.x, it.y, it.w, it.h], after);
+    }
+
+    #[test]
+    fn set_order_undo_redo_restores_order() {
+        let mut doc = Document::default();
+        let mut stack = UndoStack::default();
+        let ids: Vec<_> = (0..3).map(|_| text_item()).map(|mut it| {
+            it.id = uuid::Uuid::new_v4();
+            let id = it.id;
+            doc.items.push(it);
+            id
+        }).collect();
+
+        // Bring the first item to the front.
+        let before = ids.clone();
+        let after = vec![ids[1], ids[2], ids[0]];
+        stack.execute(&mut doc, Command::SetOrder { before, after: after.clone() });
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), after);
+
+        stack.undo(&mut doc);
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+
+        stack.redo(&mut doc);
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), after);
+    }
+
+    #[test]
+    fn batch_undo_redo_restores_multi_delete() {
+        let mut doc = Document::default();
+        let mut stack = UndoStack::default();
+        let ids: Vec<_> = (0..3).map(|_| text_item()).map(|mut it| {
+            it.id = uuid::Uuid::new_v4();
+            let id = it.id;
+            doc.items.push(it);
+            id
+        }).collect();
+
+        // Delete items at index 2 then 0 (highest-first, as the editor does).
+        let cmds = vec![
+            Command::Remove { index: 2, item: doc.items[2].clone(), blob: None },
+            Command::Remove { index: 0, item: doc.items[0].clone(), blob: None },
+        ];
+        stack.execute(&mut doc, Command::Batch(cmds));
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![ids[1]]);
+
+        stack.undo(&mut doc);
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+
+        stack.redo(&mut doc);
+        assert_eq!(doc.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![ids[1]]);
     }
 
     #[test]

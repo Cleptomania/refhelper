@@ -1,5 +1,6 @@
-//! egui "chrome" around the canvas: menu bar, status bar, inspector side panel,
-//! and the settings dialog (theme + configurable keyboard shortcuts).
+//! egui "chrome" around the canvas: menu bar, status bar, the image right-click
+//! context menu, the floating text-style popup, and the settings dialog (theme +
+//! configurable keyboard shortcuts).
 
 use egui::Color32;
 
@@ -101,81 +102,113 @@ pub fn status_bar(editor: &mut Editor, ui: &mut egui::Ui) {
     });
 }
 
-pub fn inspector(editor: &mut Editor, ui: &mut egui::Ui) {
-    egui::Panel::right("inspector").resizable(false).default_size(220.0).show_inside(ui, |ui| {
-        ui.heading("Inspector");
-        ui.separator();
-
-        let Some(id) = editor.selected_id() else {
-            ui.label("Nothing selected.");
-            ui.add_space(8.0);
-            ui.label("Click an item to select it. Double-click a text box to edit it.");
-            return;
-        };
-
-        let is_image = matches!(editor.selected_item_kind(), Some(ItemKind::Image(_)));
-        if is_image {
-            if let Some(tex) = editor.texture_id(id) {
-                let avail = ui.available_width().min(200.0);
-                ui.add(
-                    egui::Image::new(egui::load::SizedTexture::new(
-                        tex,
-                        egui::vec2(avail, avail * 0.66),
-                    ))
-                    .maintain_aspect_ratio(true)
-                    .fit_to_exact_size(egui::vec2(avail, avail)),
-                );
-            }
-            ui.add_space(6.0);
-            if ui.button("Copy to clipboard").clicked() {
-                editor.copy_selection();
-            }
-            if ui.button("Export image…").clicked() {
-                editor.export_selected_image();
-            }
-        } else if let Some((mut size, color, bg)) = editor.selected_text_style() {
-            let mut next = (size, color, bg);
-            ui.horizontal(|ui| {
-                ui.label("Font size");
-                ui.add(egui::DragValue::new(&mut size).range(6.0..=200.0).speed(0.5));
-            });
-            next.0 = size;
-
-            ui.horizontal(|ui| {
-                ui.label("Text color");
-                let mut c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-                if ui.color_edit_button_srgba(&mut c).changed() {
-                    next.1 = c.to_array();
+/// Right-click menu on the canvas. Images and text boxes each get a menu; the
+/// right-clicked item is already selected by `canvas_interaction`.
+pub fn canvas_context_menu(editor: &mut Editor, response: &egui::Response) {
+    match editor.selected_item_kind() {
+        Some(ItemKind::Image(_)) => {
+            response.context_menu(|ui| {
+                if ui.button("Copy to clipboard").clicked() {
+                    editor.copy_selection();
+                    ui.close();
+                }
+                if ui.button("Export image…").clicked() {
+                    editor.export_selected_image();
+                    ui.close();
+                }
+                ui.separator();
+                order_menu_items(ui, editor);
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    editor.delete_selection();
+                    ui.close();
                 }
             });
+        }
+        Some(ItemKind::Text(_)) => {
+            response.context_menu(|ui| {
+                if ui.button("Copy to clipboard").clicked() {
+                    editor.copy_selection();
+                    ui.close();
+                }
+                ui.separator();
+                order_menu_items(ui, editor);
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    editor.delete_selection();
+                    ui.close();
+                }
+            });
+        }
+        None => {}
+    }
+}
 
-            let mut has_bg = bg.is_some();
-            ui.checkbox(&mut has_bg, "Background fill");
-            if has_bg {
-                let mut b = bg.unwrap_or([20, 20, 20, 200]);
+/// Shared z-ordering entries for the canvas context menus.
+fn order_menu_items(ui: &mut egui::Ui, editor: &mut Editor) {
+    if ui.button("Bring to front").clicked() {
+        editor.bring_to_front();
+        ui.close();
+    }
+    if ui.button("Send to back").clicked() {
+        editor.send_to_back();
+        ui.close();
+    }
+}
+
+/// Floating style controls for a text box, shown next to it while it is being
+/// edited and dismissed automatically when the edit ends. Replaces the text
+/// half of the old inspector.
+pub fn text_style_popup(editor: &mut Editor, ctx: &egui::Context) {
+    let Some(anchor) = editor.editing_text_screen_rect() else { return };
+    let Some((mut size, color, bg)) = editor.selected_text_style() else { return };
+    let mut next = (size, color, bg);
+
+    egui::Area::new(egui::Id::new("text_style_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 8.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Background");
-                    let mut c = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]);
+                    ui.label("Font size");
+                    ui.add(egui::DragValue::new(&mut size).range(6.0..=200.0).speed(0.5));
+                });
+                next.0 = size;
+
+                ui.horizontal(|ui| {
+                    ui.label("Text color");
+                    let mut c =
+                        Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
                     if ui.color_edit_button_srgba(&mut c).changed() {
-                        b = c.to_array();
+                        next.1 = c.to_array();
                     }
                 });
-                next.2 = Some(b);
-            } else {
-                next.2 = None;
-            }
 
-            editor.set_selected_text_style(next);
-            let ctx = ui.ctx().clone();
-            editor.commit_style_if_idle(&ctx);
-        }
+                let mut has_bg = bg.is_some();
+                ui.checkbox(&mut has_bg, "Background fill");
+                if has_bg {
+                    let mut b = bg.unwrap_or([20, 20, 20, 200]);
+                    ui.horizontal(|ui| {
+                        ui.label("Background");
+                        let mut c = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]);
+                        if ui.color_edit_button_srgba(&mut c).changed() {
+                            b = c.to_array();
+                        }
+                    });
+                    next.2 = Some(b);
+                } else {
+                    next.2 = None;
+                }
 
-        ui.add_space(10.0);
-        ui.separator();
-        if ui.button("Delete").clicked() {
-            editor.delete_selection();
-        }
-    });
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    editor.delete_selection();
+                }
+            });
+        });
+
+    editor.set_selected_text_style(next);
+    editor.commit_style_if_idle(ctx);
 }
 
 pub fn settings_window(editor: &mut Editor, ctx: &egui::Context) {

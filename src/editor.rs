@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{
-    Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureId, TextureOptions, Vec2,
+    Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use uuid::Uuid;
 
@@ -74,17 +74,30 @@ impl Handle {
     }
 }
 
+/// Per-item rect snapshot taken at the start of a drag, so a whole group gesture
+/// collapses into a single undo step.
+type RectStart = (Uuid, [f32; 4]);
+
 enum Drag {
     None,
     Panning,
-    Moving { id: Uuid, start: [f32; 4] },
-    Resizing { id: Uuid, handle: Handle, start: [f32; 4] },
+    /// Moving every selected item by the same delta.
+    Moving { start: Vec<RectStart> },
+    /// Resizing the selection by scaling every item about the group bounds.
+    Resizing { handle: Handle, group: Rect, start: Vec<RectStart> },
+    /// Alt-drag rubber-band box selection (screen space). `additive` keeps the
+    /// prior selection (Shift held) instead of replacing it.
+    BoxSelect { origin: Pos2, current: Pos2, additive: bool },
 }
 
 struct EditState {
     id: Uuid,
     buffer: String,
     original: String,
+    /// True until the inline editor has grabbed keyboard focus once. We only
+    /// force focus on the first frame so that interacting with the floating
+    /// text-style popup doesn't yank focus back from its widgets.
+    fresh: bool,
 }
 
 /// Result of a background image-URL download, sent back to the UI thread.
@@ -99,7 +112,9 @@ pub struct Editor {
     pub undo: UndoStack,
     pub config: Config,
 
-    pub selection: Option<Uuid>,
+    /// Selected item ids in click order; the last is the "primary" used for
+    /// single-item operations (copy/export/text style).
+    pub selection: Vec<Uuid>,
     drag: Drag,
     editing: Option<EditState>,
 
@@ -137,7 +152,7 @@ impl Editor {
             camera: Camera::default(),
             undo: UndoStack::default(),
             config,
-            selection: None,
+            selection: Vec::new(),
             drag: Drag::None,
             editing: None,
             textures: HashMap::new(),
@@ -227,12 +242,16 @@ impl Editor {
         };
         let index = self.doc.items.len();
         self.undo.execute(&mut self.doc, Command::Add { index, item, blob: Some(blob) });
-        self.selection = Some(id);
+        self.select_only(id);
         self.mark_dirty();
     }
 
     fn add_text(&mut self, at: Pos2) {
-        let (w, h) = (220.0, 60.0);
+        let text = TextItem::default();
+        // The box shrink-to-fits its content (see draw_canvas); start it at the
+        // size of an empty box so it appears centered on the click, then grows
+        // as the user types.
+        let (w, h) = (text.font_size * 0.6, text.font_size);
         let id = Uuid::new_v4();
         let item = Item {
             id,
@@ -240,24 +259,126 @@ impl Editor {
             y: at.y - h / 2.0,
             w,
             h,
-            kind: ItemKind::Text(TextItem::default()),
+            kind: ItemKind::Text(text),
         };
         let index = self.doc.items.len();
         self.undo.execute(&mut self.doc, Command::Add { index, item, blob: None });
-        self.selection = Some(id);
+        self.select_only(id);
         self.editing =
-            Some(EditState { id, buffer: String::new(), original: String::new() });
+            Some(EditState { id, buffer: String::new(), original: String::new(), fresh: true });
         self.mark_dirty();
     }
 
+    // ---- selection model -------------------------------------------------
+
+    /// The "primary" selected item (most recently clicked), used for single-item
+    /// operations like copy, export, and text styling.
+    fn primary(&self) -> Option<Uuid> {
+        self.selection.last().copied()
+    }
+
+    fn is_selected(&self, id: Uuid) -> bool {
+        self.selection.contains(&id)
+    }
+
+    fn select_only(&mut self, id: Uuid) {
+        self.selection.clear();
+        self.selection.push(id);
+    }
+
+    fn add_to_selection(&mut self, id: Uuid) {
+        if !self.is_selected(id) {
+            self.selection.push(id);
+        }
+    }
+
+    fn remove_from_selection(&mut self, id: Uuid) {
+        self.selection.retain(|s| *s != id);
+    }
+
+    /// Selected ids in current draw order (back-to-front), filtering out any that
+    /// no longer exist.
+    fn ordered_selection(&self) -> Vec<Uuid> {
+        self.doc.items.iter().map(|i| i.id).filter(|id| self.is_selected(*id)).collect()
+    }
+
+    fn selection_has_image(&self) -> bool {
+        self.selection.iter().any(|id| self.doc.item(*id).is_some_and(|i| i.is_image()))
+    }
+
+    /// Selection only gets resize handles when it contains an image; text boxes
+    /// shrink-to-fit their content, so scaling them has no lasting effect.
+    fn resizable(&self) -> bool {
+        self.selection_has_image()
+    }
+
+    /// Union of every selected item's rect, in canvas space.
+    fn selection_bounds(&self) -> Option<Rect> {
+        let mut items = self.selection.iter().filter_map(|id| self.doc.item(*id));
+        let mut bounds = items.next()?.rect();
+        for item in items {
+            bounds = bounds.union(item.rect());
+        }
+        Some(bounds)
+    }
+
     pub fn delete_selection(&mut self) {
-        let Some(id) = self.selection else { return };
-        let Some(index) = self.doc.index_of(id) else { return };
-        let item = self.doc.items[index].clone();
-        let blob = self.doc.blobs.get(&id).cloned();
-        self.undo.execute(&mut self.doc, Command::Remove { index, item, blob });
-        self.selection = None;
+        if self.selection.is_empty() {
+            return;
+        }
+        // Remove from the highest index down so earlier removals don't shift the
+        // indices of items still to be removed.
+        let mut targets: Vec<(usize, Uuid)> = self
+            .selection
+            .iter()
+            .filter_map(|id| self.doc.index_of(*id).map(|i| (i, *id)))
+            .collect();
+        targets.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+        let cmds: Vec<Command> = targets
+            .into_iter()
+            .map(|(index, id)| {
+                let item = self.doc.items[index].clone();
+                let blob = self.doc.blobs.get(&id).cloned();
+                Command::Remove { index, item, blob }
+            })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        self.undo.execute(&mut self.doc, batch(cmds));
+        self.selection.clear();
         self.editing = None;
+        self.mark_dirty();
+    }
+
+    /// Raise the selected items to the top of the draw order (in front of all
+    /// other items), preserving their relative order.
+    pub fn bring_to_front(&mut self) {
+        self.reorder_selection(true);
+    }
+
+    /// Lower the selected items to the bottom of the draw order (behind all
+    /// other items), preserving their relative order.
+    pub fn send_to_back(&mut self) {
+        self.reorder_selection(false);
+    }
+
+    fn reorder_selection(&mut self, to_front: bool) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let before: Vec<Uuid> = self.doc.items.iter().map(|i| i.id).collect();
+        let selected = self.ordered_selection();
+        let rest: Vec<Uuid> = before.iter().copied().filter(|id| !self.is_selected(*id)).collect();
+        let after: Vec<Uuid> = if to_front {
+            rest.into_iter().chain(selected).collect()
+        } else {
+            selected.into_iter().chain(rest).collect()
+        };
+        if before == after {
+            return;
+        }
+        self.undo.execute(&mut self.doc, Command::SetOrder { before, after });
         self.mark_dirty();
     }
 
@@ -315,7 +436,7 @@ impl Editor {
     }
 
     pub fn copy_selection(&mut self) {
-        let Some(id) = self.selection else { return };
+        let Some(id) = self.primary() else { return };
         let Some(item) = self.doc.item(id) else { return };
         match &item.kind {
             ItemKind::Image(_) => {
@@ -339,7 +460,7 @@ impl Editor {
     }
 
     pub fn export_selected_image(&mut self) {
-        let Some(id) = self.selection else { return };
+        let Some(id) = self.primary() else { return };
         let Some(item) = self.doc.item(id) else { return };
         let ItemKind::Image(meta) = &item.kind else {
             self.status = Some("Select an image to export".into());
@@ -387,7 +508,7 @@ impl Editor {
     fn new_canvas(&mut self) {
         self.doc = Document::default();
         self.undo.clear();
-        self.selection = None;
+        self.selection.clear();
         self.editing = None;
         self.current_path = None;
         self.camera = Camera::default();
@@ -423,7 +544,7 @@ impl Editor {
                 Ok(doc) => {
                     self.doc = doc;
                     self.undo.clear();
-                    self.selection = None;
+                    self.selection.clear();
                     self.editing = None;
                     self.camera = Camera::default();
                     self.current_path = Some(path.clone());
@@ -474,12 +595,11 @@ impl Editor {
                 self.camera = Camera::default();
             }
             Action::SelectAll => {
-                // Single-selection model: select the top-most item.
-                self.selection = self.doc.items.last().map(|i| i.id);
+                self.selection = self.doc.items.iter().map(|i| i.id).collect();
             }
             Action::Deselect => {
                 self.commit_edit();
-                self.selection = None;
+                self.selection.clear();
             }
         }
     }
@@ -554,7 +674,6 @@ impl Editor {
         crate::ui::menu_bar(self, ui);
         crate::ui::status_bar(self, ui);
         crate::ui::settings_window(self, &ctx);
-        crate::ui::inspector(self, ui);
 
         let style = ctx.global_style();
         egui::CentralPanel::default()
@@ -565,7 +684,12 @@ impl Editor {
                 self.canvas_rect = rect;
                 self.canvas_interaction(ui, rect, &response);
                 self.draw_canvas(ui, rect);
+                // Right-click menu for images lives on the canvas response.
+                crate::ui::canvas_context_menu(self, &response);
             });
+
+        // Floating style controls that hover next to a text box while editing.
+        crate::ui::text_style_popup(self, &ctx);
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -578,9 +702,10 @@ impl Editor {
     // ---- interaction -----------------------------------------------------
 
     fn handle_under(&self, screen: Pos2) -> Option<Handle> {
-        let id = self.selection?;
-        let item = self.doc.item(id)?;
-        let r = self.camera.rect_to_screen(item.rect());
+        if !self.resizable() {
+            return None;
+        }
+        let r = self.camera.rect_to_screen(self.selection_bounds()?);
         Handle::ALL.into_iter().find(|h| {
             Rect::from_center_size(h.pos(r), Vec2::splat(HANDLE_SIZE * 2.0)).contains(screen)
         })
@@ -604,28 +729,37 @@ impl Editor {
 
         if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = response.interact_pointer_pos() {
-                if let Some(handle) = self.handle_under(p) {
-                    if let Some(id) = self.selection {
-                        if let Some(item) = self.doc.item(id) {
-                            self.drag = Drag::Resizing {
-                                id,
-                                handle,
-                                start: [item.x, item.y, item.w, item.h],
-                            };
-                        }
-                    }
+                let mods = response.ctx.input(|i| i.modifiers);
+                if mods.alt {
+                    // Alt-drag rubber-bands a box selection; Shift extends.
+                    self.drag = Drag::BoxSelect { origin: p, current: p, additive: mods.shift };
+                } else if let Some(handle) = self.handle_under(p) {
+                    self.drag = Drag::Resizing {
+                        handle,
+                        group: self.selection_bounds().unwrap_or(Rect::NOTHING),
+                        start: self.rect_snapshot(),
+                    };
                 } else {
                     let canvas_p = self.camera.screen_to_canvas(p);
                     match self.doc.hit_test(canvas_p) {
                         Some(id) => {
-                            self.selection = Some(id);
-                            let item = self.doc.item(id).unwrap();
-                            self.drag =
-                                Drag::Moving { id, start: [item.x, item.y, item.w, item.h] };
+                            if self.editing.as_ref().is_some_and(|e| e.id != id) {
+                                self.commit_edit();
+                            }
+                            // Dragging an unselected item selects just it; dragging
+                            // one already in the selection moves the whole group.
+                            if !self.is_selected(id) {
+                                self.select_only(id);
+                            }
+                            self.drag = Drag::Moving { start: self.rect_snapshot() };
                         }
                         None => {
-                            self.selection = None;
-                            self.commit_edit();
+                            // Keep the selection when a modifier is held, so
+                            // panning past empty canvas doesn't wipe a group.
+                            if !mods.shift && !mods.command {
+                                self.selection.clear();
+                                self.commit_edit();
+                            }
                             self.drag = Drag::Panning;
                         }
                     }
@@ -635,40 +769,109 @@ impl Editor {
 
         if response.dragged_by(egui::PointerButton::Primary) {
             let delta = response.drag_delta();
+            // Track the rubber-band endpoint (needs a mutable borrow of the state).
+            if let Drag::BoxSelect { current, .. } = &mut self.drag {
+                if let Some(p) = response.interact_pointer_pos() {
+                    *current = p;
+                }
+            }
             match &self.drag {
                 Drag::Panning => self.camera.offset += delta,
-                Drag::Moving { id, .. } => {
-                    let id = *id;
+                Drag::Moving { .. } => {
                     let world_delta = delta / self.camera.zoom;
-                    if let Some(item) = self.doc.item_mut(id) {
-                        item.x += world_delta.x;
-                        item.y += world_delta.y;
+                    for id in self.selection.clone() {
+                        if let Some(item) = self.doc.item_mut(id) {
+                            item.x += world_delta.x;
+                            item.y += world_delta.y;
+                        }
                     }
                 }
-                Drag::Resizing { id, handle, .. } => {
-                    let (id, handle) = (*id, *handle);
+                Drag::Resizing { handle, group, start } => {
+                    let (handle, group, start) = (*handle, *group, start.clone());
                     if let Some(p) = response.interact_pointer_pos() {
                         let c = self.camera.screen_to_canvas(p);
                         let shift = response.ctx.input(|i| i.modifiers.shift);
-                        self.apply_resize(id, handle, c, shift);
+                        self.apply_group_resize(handle, group, &start, c, shift);
                     }
                 }
-                Drag::None => {}
+                Drag::BoxSelect { .. } | Drag::None => {}
             }
         }
 
         if response.drag_stopped() {
             match std::mem::replace(&mut self.drag, Drag::None) {
-                Drag::Moving { id, start } | Drag::Resizing { id, start, .. } => {
-                    if let Some(item) = self.doc.item(id) {
-                        let after = [item.x, item.y, item.w, item.h];
-                        if after != start {
-                            self.undo.record(Command::Transform { id, before: start, after });
-                            self.mark_dirty();
+                Drag::Moving { start } | Drag::Resizing { start, .. } => {
+                    // Collapse the whole gesture into one undo step covering every
+                    // item that actually moved or resized.
+                    let cmds: Vec<Command> = start
+                        .into_iter()
+                        .filter_map(|(id, before)| {
+                            let item = self.doc.item(id)?;
+                            let after = [item.x, item.y, item.w, item.h];
+                            (after != before).then_some(Command::Transform { id, before, after })
+                        })
+                        .collect();
+                    if !cmds.is_empty() {
+                        self.undo.record(batch(cmds));
+                        self.mark_dirty();
+                    }
+                }
+                Drag::BoxSelect { origin, current, additive } => {
+                    self.apply_box_select(origin, current, additive);
+                }
+                _ => {}
+            }
+        }
+
+        // A plain click (no drag) selects the item under the cursor. Shift-click
+        // adds to the selection, Ctrl/Cmd-click removes from it, and a plain click
+        // on empty canvas clears it.
+        if response.clicked() {
+            if let Some(p) = response.interact_pointer_pos() {
+                if self.handle_under(p).is_none() {
+                    let mods = response.ctx.input(|i| i.modifiers);
+                    let canvas_p = self.camera.screen_to_canvas(p);
+                    match self.doc.hit_test(canvas_p) {
+                        Some(id) => {
+                            if self.editing.as_ref().is_some_and(|e| e.id != id) {
+                                self.commit_edit();
+                            }
+                            if mods.command {
+                                self.remove_from_selection(id);
+                            } else if mods.shift {
+                                self.add_to_selection(id);
+                            } else {
+                                self.select_only(id);
+                            }
+                        }
+                        None => {
+                            // Keep the selection when a modifier is held so an
+                            // accidental empty click doesn't wipe a built-up group.
+                            if !mods.shift && !mods.command {
+                                self.selection.clear();
+                                self.commit_edit();
+                            }
                         }
                     }
                 }
-                _ => {}
+            }
+        }
+
+        // Right-click selects the item under the cursor so the canvas context menu
+        // acts on the right target. Right-clicking an item already in a multi
+        // selection keeps the group, so the menu can act on all of them.
+        if response.secondary_clicked() {
+            if let Some(p) = response.interact_pointer_pos() {
+                let canvas_p = self.camera.screen_to_canvas(p);
+                let hit = self.doc.hit_test(canvas_p);
+                if hit != self.editing.as_ref().map(|e| e.id) {
+                    self.commit_edit();
+                }
+                match hit {
+                    Some(id) if !self.is_selected(id) => self.select_only(id),
+                    Some(_) => {}
+                    None => self.selection.clear(),
+                }
             }
         }
 
@@ -677,15 +880,23 @@ impl Editor {
             if let Some(p) = response.interact_pointer_pos() {
                 let canvas_p = self.camera.screen_to_canvas(p);
                 if let Some(id) = self.doc.hit_test(canvas_p) {
-                    if let Some(item) = self.doc.item(id) {
-                        if let ItemKind::Text(t) = &item.kind {
-                            self.selection = Some(id);
-                            self.editing = Some(EditState {
-                                id,
-                                buffer: t.text.clone(),
-                                original: t.text.clone(),
-                            });
-                        }
+                    let already = self.editing.as_ref().is_some_and(|e| e.id == id);
+                    let text = match self.doc.item(id) {
+                        Some(item) => match &item.kind {
+                            ItemKind::Text(t) => Some(t.text.clone()),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let (false, Some(text)) = (already, text) {
+                        self.commit_edit();
+                        self.select_only(id);
+                        self.editing = Some(EditState {
+                            id,
+                            buffer: text.clone(),
+                            original: text,
+                            fresh: true,
+                        });
                     }
                 }
             }
@@ -694,62 +905,92 @@ impl Editor {
         let _ = rect;
     }
 
-    fn apply_resize(&mut self, id: Uuid, handle: Handle, cursor: Pos2, lock_aspect: bool) {
-        let Some(item) = self.doc.item(id) else { return };
-        let r = item.rect();
-        let (mut left, mut top, mut right, mut bottom) =
-            (r.min.x, r.min.y, r.max.x, r.max.y);
+    /// Snapshot every selected item's rect at the start of a drag.
+    fn rect_snapshot(&self) -> Vec<RectStart> {
+        self.selection
+            .iter()
+            .filter_map(|id| self.doc.item(*id).map(|i| (*id, [i.x, i.y, i.w, i.h])))
+            .collect()
+    }
 
-        if handle.has_west() {
-            left = cursor.x;
-        }
-        if handle.has_east() {
-            right = cursor.x;
-        }
-        if handle.has_north() {
-            top = cursor.y;
-        }
-        if handle.has_south() {
-            bottom = cursor.y;
-        }
+    /// Scale every selected item about the group's bounding box. `group` and
+    /// `start` are the bounds and per-item rects captured when the drag began;
+    /// `cursor` is the live pointer in canvas space.
+    fn apply_group_resize(
+        &mut self,
+        handle: Handle,
+        group: Rect,
+        start: &[RectStart],
+        cursor: Pos2,
+        lock_aspect: bool,
+    ) {
+        let (gw, gh) = (group.width(), group.height());
+        // The opposite edge/corner stays put; everything scales away from it.
+        let anchor_x = if handle.has_west() { group.max.x } else { group.min.x };
+        let anchor_y = if handle.has_north() { group.max.y } else { group.min.y };
 
-        let mut new = Rect::from_min_max(
-            Pos2::new(left.min(right), top.min(bottom)),
-            Pos2::new(left.max(right), top.max(bottom)),
-        );
-
-        // Lock aspect ratio for image corner handles (default), or when Shift held.
-        let is_image = item.is_image();
-        if handle.is_corner() && (is_image ^ lock_aspect) {
-            let aspect = if r.height() > 0.0 { r.width() / r.height() } else { 1.0 };
-            let mut w = new.width().max(MIN_ITEM_SIZE);
-            let mut h = new.height().max(MIN_ITEM_SIZE);
-            // Drive the smaller scaling axis from the larger to feel natural.
-            if w / aspect >= h {
-                h = w / aspect;
-            } else {
-                w = h * aspect;
+        // Per-axis scale, derived from the distance between the anchor and cursor.
+        // Axes the handle doesn't touch keep a scale of 1 (no movement).
+        let mut sx = 1.0;
+        let mut sy = 1.0;
+        if gw > 0.0 {
+            if handle.has_west() {
+                sx = (anchor_x - cursor.x).max(MIN_ITEM_SIZE) / gw;
+            } else if handle.has_east() {
+                sx = (cursor.x - anchor_x).max(MIN_ITEM_SIZE) / gw;
             }
-            // Anchor at the opposite corner.
-            let anchor = Pos2::new(
-                if handle.has_west() { r.max.x } else { r.min.x },
-                if handle.has_north() { r.max.y } else { r.min.y },
-            );
-            let min = Pos2::new(
-                if handle.has_west() { anchor.x - w } else { anchor.x },
-                if handle.has_north() { anchor.y - h } else { anchor.y },
-            );
-            new = Rect::from_min_size(min, Vec2::new(w, h));
+        }
+        if gh > 0.0 {
+            if handle.has_north() {
+                sy = (anchor_y - cursor.y).max(MIN_ITEM_SIZE) / gh;
+            } else if handle.has_south() {
+                sy = (cursor.y - anchor_y).max(MIN_ITEM_SIZE) / gh;
+            }
         }
 
-        // Enforce a minimum size.
-        let w = new.width().max(MIN_ITEM_SIZE);
-        let h = new.height().max(MIN_ITEM_SIZE);
-        new = Rect::from_min_size(new.min, Vec2::new(w, h));
-
-        if let Some(item) = self.doc.item_mut(id) {
-            item.set_rect(new);
+        // Lock aspect on corner handles for images (default) or when Shift held,
+        // driving both axes from the larger scale so it feels natural.
+        if handle.is_corner() && (self.selection_has_image() ^ lock_aspect) {
+            let s = sx.max(sy);
+            sx = s;
+            sy = s;
         }
+
+        for (id, r) in start {
+            let nx = anchor_x + (r[0] - anchor_x) * sx;
+            let ny = anchor_y + (r[1] - anchor_y) * sy;
+            let nw = (r[2] * sx).max(1.0);
+            let nh = (r[3] * sy).max(1.0);
+            if let Some(item) = self.doc.item_mut(*id) {
+                item.x = nx;
+                item.y = ny;
+                item.w = nw;
+                item.h = nh;
+            }
+        }
+    }
+
+    /// Finalize a rubber-band selection: pick every item whose rect intersects the
+    /// dragged box. Replaces the selection unless `additive` (Shift) was held.
+    fn apply_box_select(&mut self, origin: Pos2, current: Pos2, additive: bool) {
+        let box_canvas = Rect::from_two_pos(
+            self.camera.screen_to_canvas(origin),
+            self.camera.screen_to_canvas(current),
+        );
+        if !additive {
+            self.selection.clear();
+        }
+        let hits: Vec<Uuid> = self
+            .doc
+            .items
+            .iter()
+            .filter(|i| i.rect().intersects(box_canvas))
+            .map(|i| i.id)
+            .collect();
+        for id in hits {
+            self.add_to_selection(id);
+        }
+        self.commit_edit();
     }
 
     // ---- drawing ---------------------------------------------------------
@@ -759,7 +1000,34 @@ impl Editor {
         let zoom = self.camera.zoom;
 
         // Snapshot what we need so we can also add interactive widgets afterwards.
-        let mut editing_overlay: Option<(Uuid, Rect)> = None;
+        let mut editing_overlay: Option<(Uuid, Rect, FontId, Color32)> = None;
+
+        // Shrink-to-fit: size every text box to its (live) content before drawing,
+        // so the box always hugs the actual stylized text — including mid-edit.
+        let mut text_sizes: Vec<(Uuid, f32, f32)> = Vec::new();
+        for item in &self.doc.items {
+            let ItemKind::Text(t) = &item.kind else { continue };
+            let content = match self.editing.as_ref() {
+                Some(e) if e.id == item.id => e.buffer.clone(),
+                _ => t.text.clone(),
+            };
+            // Measure in canvas space (unzoomed font); the galley breaks at '\n'
+            // only, so the box width tracks the longest line.
+            let galley =
+                painter.layout_no_wrap(content, FontId::proportional(t.font_size), Color32::WHITE);
+            let size = galley.size();
+            // A little horizontal slack keeps the edit cursor from clipping or
+            // wrapping at the right edge; keep empty boxes visible and clickable.
+            let w = (size.x + t.font_size * 0.3).max(t.font_size * 0.6);
+            let h = size.y.max(t.font_size);
+            text_sizes.push((item.id, w, h));
+        }
+        for (id, w, h) in text_sizes {
+            if let Some(item) = self.doc.item_mut(id) {
+                item.w = w;
+                item.h = h;
+            }
+        }
 
         for item in &self.doc.items {
             let screen = self.camera.rect_to_screen(item.rect());
@@ -783,36 +1051,49 @@ impl Editor {
                     if let Some(bg) = t.background {
                         painter.rect_filled(screen, 2.0, Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], bg[3]));
                     }
+                    let color = Color32::from_rgba_unmultiplied(
+                        t.color[0], t.color[1], t.color[2], t.color[3],
+                    );
+                    let font = FontId::proportional(t.font_size * zoom);
                     let editing_this = self.editing.as_ref().is_some_and(|e| e.id == item.id);
                     if editing_this {
-                        editing_overlay = Some((item.id, screen));
+                        editing_overlay = Some((item.id, screen, font, color));
                     } else {
-                        let color = Color32::from_rgba_unmultiplied(
-                            t.color[0], t.color[1], t.color[2], t.color[3],
-                        );
-                        let galley = painter.layout(
-                            t.text.clone(),
-                            FontId::proportional(t.font_size * zoom),
-                            color,
-                            screen.width().max(1.0),
-                        );
+                        let galley = painter.layout_no_wrap(t.text.clone(), font, color);
                         painter.galley(screen.min, galley, color);
                     }
                 }
             }
         }
 
-        // Selection outline + resize handles.
-        if let Some(id) = self.selection {
-            if let Some(item) = self.doc.item(id) {
+        // Selection outline around every selected item.
+        let accent = ui.visuals().selection.bg_fill;
+        for id in &self.selection {
+            if let Some(item) = self.doc.item(*id) {
                 let screen = self.camera.rect_to_screen(item.rect());
-                let accent = ui.visuals().selection.bg_fill;
                 painter.rect_stroke(
                     screen,
                     0.0,
                     Stroke::new(1.5, accent),
                     egui::StrokeKind::Outside,
                 );
+            }
+        }
+
+        // Resize handles on the group bounding box (only when an image is selected;
+        // text boxes auto-size to their content, so they get no handles).
+        if self.resizable() {
+            if let Some(bounds) = self.selection_bounds() {
+                let screen = self.camera.rect_to_screen(bounds);
+                // A faint frame distinguishes the group box from individual items.
+                if self.selection.len() > 1 {
+                    painter.rect_stroke(
+                        screen,
+                        0.0,
+                        Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 for h in Handle::ALL {
                     let hr = Rect::from_center_size(h.pos(screen), Vec2::splat(HANDLE_SIZE));
                     painter.rect_filled(hr, 1.0, accent);
@@ -826,44 +1107,58 @@ impl Editor {
             }
         }
 
+        // Rubber-band rectangle while alt-dragging a box selection.
+        if let Drag::BoxSelect { origin, current, .. } = &self.drag {
+            let r = Rect::from_two_pos(*origin, *current);
+            painter.rect_filled(r, 0.0, accent.gamma_multiply(0.1));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        }
+
         // Inline text editor overlaid on the item being edited.
-        if let Some((id, screen)) = editing_overlay {
-            let mut commit = false;
+        if let Some((id, screen, font, color)) = editing_overlay {
             if let Some(edit) = &mut self.editing {
                 let resp = ui.put(
                     screen,
-                    egui::TextEdit::multiline(&mut edit.buffer).desired_width(screen.width()),
+                    egui::TextEdit::multiline(&mut edit.buffer)
+                        // Stable id so keyboard focus survives across frames even
+                        // when the box moves or resizes mid-edit.
+                        .id(egui::Id::new(("inline_text_edit", id)))
+                        .desired_width(screen.width())
+                        .font(font)
+                        .text_color(color)
+                        // Transparent frame + no margin so the live text lines up
+                        // with the rendered galley and our painted background shows.
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO),
                 );
-                resp.request_focus();
-                if resp.lost_focus() {
-                    commit = true;
+                // Only force focus once; afterwards focus follows the user so they
+                // can click into the floating style popup without ending the edit.
+                if edit.fresh {
+                    resp.request_focus();
+                    edit.fresh = false;
                 }
             }
-            if commit {
-                self.commit_edit();
-            }
-            let _ = id;
         }
     }
 
-    /// Returns the texture id for an image item (used by the inspector preview).
-    pub fn texture_id(&self, id: Uuid) -> Option<TextureId> {
-        self.textures.get(&id).map(|t| t.id())
-    }
-
-    // ---- inspector helpers (text style editing) -------------------------
-
-    pub fn selected_id(&self) -> Option<Uuid> {
-        self.selection
-    }
+    // ---- selection / text-style helpers (used by the chrome in ui.rs) ----
 
     pub fn selected_item_kind(&self) -> Option<&ItemKind> {
-        self.selection.and_then(|id| self.doc.item(id)).map(|i| &i.kind)
+        self.primary().and_then(|id| self.doc.item(id)).map(|i| &i.kind)
+    }
+
+    /// Screen rect of the text box currently being edited, for anchoring the
+    /// floating style popup. `None` when not editing a text item.
+    pub fn editing_text_screen_rect(&self) -> Option<Rect> {
+        let id = self.editing.as_ref()?.id;
+        let item = self.doc.item(id)?;
+        matches!(item.kind, ItemKind::Text(_))
+            .then(|| self.camera.rect_to_screen(item.rect()))
     }
 
     /// Current style of the selected text item, if any.
     pub fn selected_text_style(&self) -> Option<TextStyle> {
-        let id = self.selection?;
+        let id = self.primary()?;
         match &self.doc.item(id)?.kind {
             ItemKind::Text(t) => Some((t.font_size, t.color, t.background)),
             _ => None,
@@ -873,7 +1168,7 @@ impl Editor {
     /// Apply a style change live, anchoring the pre-edit value for a coalesced
     /// undo step.
     pub fn set_selected_text_style(&mut self, style: TextStyle) {
-        let Some(id) = self.selection else { return };
+        let Some(id) = self.primary() else { return };
         let Some(item) = self.doc.item_mut(id) else { return };
         let ItemKind::Text(t) = &mut item.kind else { return };
         let current = (t.font_size, t.color, t.background);
@@ -907,6 +1202,13 @@ impl Editor {
             self.undo.record(Command::SetTextStyle { id, before, after });
         }
     }
+}
+
+/// Wrap several commands as one undo step, unwrapping the single-command case so
+/// a lone move/resize/delete stays a plain `Command` (and existing behavior is
+/// unchanged). `cmds` must be non-empty.
+fn batch(mut cmds: Vec<Command>) -> Command {
+    if cmds.len() == 1 { cmds.pop().unwrap() } else { Command::Batch(cmds) }
 }
 
 /// (font_size, color, optional background).

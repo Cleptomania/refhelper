@@ -105,7 +105,9 @@ impl State {
             &window,
             Some(window.scale_factor() as f32),
             None,
-            None,
+            // Without this egui falls back to a conservative 2048px texture limit,
+            // rejecting larger images. Use the GPU's real max texture dimension.
+            Some(gfx.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(
             &gfx.device,

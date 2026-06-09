@@ -29,7 +29,8 @@ impl Default for TextItem {
             text: String::new(),
             font_size: 20.0,
             color: [230, 230, 230, 255],
-            background: None,
+            // Subtle translucent dark fill so text boxes stand out from the canvas.
+            background: Some([77, 77, 77, 140]),
         }
     }
 }
@@ -62,13 +63,6 @@ pub struct Item {
 impl Item {
     pub fn rect(&self) -> Rect {
         Rect::from_min_size(Pos2::new(self.x, self.y), Vec2::new(self.w, self.h))
-    }
-
-    pub fn set_rect(&mut self, r: Rect) {
-        self.x = r.min.x;
-        self.y = r.min.y;
-        self.w = r.width().max(1.0);
-        self.h = r.height().max(1.0);
     }
 
     pub fn is_image(&self) -> bool {
