@@ -52,16 +52,18 @@ cargo run --release
 
 ### Windowing backend (Linux/BSD)
 
-By default winit auto-detects the backend (Wayland when available, else X11).
-winit's **Wayland** backend has no drag-and-drop, so to drag image **files** in
-from a file manager, force the **X11** backend (works under XWayland too):
+The app defaults to the **X11** backend (works under XWayland too), because
+winit's Wayland backend currently has no drag-and-drop — so X11 is needed to
+drag image **files** in from a file manager. Override with `REFHELPER_BACKEND`:
 
 ```sh
-REFHELPER_BACKEND=x11 cargo run --release
+REFHELPER_BACKEND=wayland cargo run --release   # force native Wayland
+REFHELPER_BACKEND=auto    cargo run --release   # winit auto-detection
+REFHELPER_BACKEND=x11     cargo run --release   # force X11 (the default)
 ```
 
-`REFHELPER_BACKEND=wayland` forces Wayland; an unset/unknown value uses
-auto-detection. If a forced backend is unavailable, it falls back to auto.
+Use `auto` once winit's Wayland backend gains drag-and-drop support. If the
+preferred backend is unavailable, the app falls back to auto-detection.
 (Dragging an image straight from a web page still isn't possible on any backend
 — the OS only hands winit file paths, not URLs; use Copy Image / paste a URL.)
 

@@ -30,39 +30,52 @@ fn main() -> Result<()> {
 
 /// Build the event loop, honouring `REFHELPER_BACKEND` on Linux/BSD.
 ///
-/// By default winit auto-detects the windowing backend (Wayland when available,
-/// else X11). Set `REFHELPER_BACKEND=x11` to force the X11 backend — useful
-/// because winit's Wayland backend has no drag-and-drop, whereas X11 (incl.
-/// XWayland) delivers file drops. `REFHELPER_BACKEND=wayland` forces Wayland.
+/// **X11 is the default** because winit's Wayland backend has no drag-and-drop,
+/// whereas X11 (incl. XWayland) delivers file drops. Override with
+/// `REFHELPER_BACKEND=wayland` to force Wayland, or `=auto` to use winit's
+/// auto-detection (the right choice once winit's Wayland backend gains
+/// drag-and-drop). If the preferred backend is unavailable, it falls back to
+/// auto-detection.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn build_event_loop() -> Result<EventLoop<()>> {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     use winit::platform::x11::EventLoopBuilderExtX11;
 
-    let backend = std::env::var("REFHELPER_BACKEND").unwrap_or_default().to_ascii_lowercase();
+    let requested = std::env::var("REFHELPER_BACKEND").unwrap_or_default().to_ascii_lowercase();
     let mut builder = EventLoop::builder();
-    let forced = match backend.as_str() {
-        "x11" => {
-            log::info!("REFHELPER_BACKEND=x11: forcing the X11 backend");
-            builder.with_x11();
-            true
-        }
+    let forced = match requested.as_str() {
         "wayland" => {
             log::info!("REFHELPER_BACKEND=wayland: forcing the Wayland backend");
             builder.with_wayland();
             true
         }
-        "" => false,
-        other => {
-            log::warn!("unknown REFHELPER_BACKEND='{other}'; using auto-detection");
+        "auto" => {
+            log::info!("REFHELPER_BACKEND=auto: using winit backend auto-detection");
             false
+        }
+        "x11" => {
+            log::info!("REFHELPER_BACKEND=x11: forcing the X11 backend");
+            builder.with_x11();
+            true
+        }
+        "" => {
+            log::info!(
+                "defaulting to the X11 backend (set REFHELPER_BACKEND=wayland or =auto to change)"
+            );
+            builder.with_x11();
+            true
+        }
+        other => {
+            log::warn!("unknown REFHELPER_BACKEND='{other}'; defaulting to the X11 backend");
+            builder.with_x11();
+            true
         }
     };
 
     match builder.build() {
         Ok(event_loop) => Ok(event_loop),
         Err(e) if forced => {
-            log::warn!("forced backend unavailable ({e}); falling back to auto-detection");
+            log::warn!("preferred backend unavailable ({e}); falling back to auto-detection");
             Ok(EventLoop::builder().build()?)
         }
         Err(e) => Err(e.into()),
