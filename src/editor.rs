@@ -87,6 +87,12 @@ struct EditState {
     original: String,
 }
 
+/// Result of a background image-URL download, sent back to the UI thread.
+struct FetchMsg {
+    at: Pos2,
+    result: Result<(ImageBlob, [f32; 2]), String>,
+}
+
 pub struct Editor {
     pub doc: Document,
     pub camera: Camera,
@@ -116,10 +122,16 @@ pub struct Editor {
     // --- external drag-and-drop, fed from the windowing layer ---
     pub dropped_files: Vec<PathBuf>,
     pub status: Option<String>,
+
+    // --- background image-URL downloads ---
+    fetch_tx: std::sync::mpsc::Sender<FetchMsg>,
+    fetch_rx: std::sync::mpsc::Receiver<FetchMsg>,
+    pending_fetches: usize,
 }
 
 impl Editor {
     pub fn new(config: Config) -> Self {
+        let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         Self {
             doc: Document::default(),
             camera: Camera::default(),
@@ -137,6 +149,9 @@ impl Editor {
             style_anchor: None,
             dropped_files: Vec::new(),
             status: None,
+            fetch_tx,
+            fetch_rx,
+            pending_fetches: 0,
         }
     }
 
@@ -257,12 +272,45 @@ impl Editor {
             }
             Ok(Pasted::Text(text)) => {
                 let at = self.view_center_canvas();
-                self.add_text(at);
-                if let Some(edit) = &mut self.editing {
-                    edit.buffer = text;
+                if let Some(url) = url_candidate(&text) {
+                    self.start_url_fetch(url.to_string(), at);
+                } else {
+                    self.add_text(at);
+                    if let Some(edit) = &mut self.editing {
+                        edit.buffer = text;
+                    }
                 }
             }
             Err(e) => self.status = Some(format!("Paste failed: {e}")),
+        }
+    }
+
+    /// Kick off a background download of an image URL; the result is collected
+    /// in `poll_fetches` on a later frame so the UI never blocks.
+    fn start_url_fetch(&mut self, url: String, at: Pos2) {
+        let tx = self.fetch_tx.clone();
+        std::thread::spawn(move || {
+            let result = io::fetch_image_url(&url).map_err(|e| e.to_string());
+            let _ = tx.send(FetchMsg { at, result });
+        });
+        self.pending_fetches += 1;
+        self.status = Some("Downloading image…".into());
+    }
+
+    /// Collect any finished downloads and keep repainting while some are pending.
+    fn poll_fetches(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.fetch_rx.try_recv() {
+            self.pending_fetches = self.pending_fetches.saturating_sub(1);
+            match msg.result {
+                Ok((blob, natural)) => {
+                    self.add_image(blob, natural, msg.at);
+                    self.status = Some("Fetched image from URL".into());
+                }
+                Err(e) => self.status = Some(format!("Couldn't fetch image: {e}")),
+            }
+        }
+        if self.pending_fetches > 0 {
+            ctx.request_repaint();
         }
     }
 
@@ -501,6 +549,7 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.sync_textures(&ctx);
+        self.poll_fetches(&ctx);
 
         crate::ui::menu_bar(self, ui);
         crate::ui::status_bar(self, ui);
@@ -862,6 +911,15 @@ impl Editor {
 
 /// (font_size, color, optional background).
 pub type TextStyle = (f32, [u8; 4], Option<[u8; 4]>);
+
+/// If the pasted text is a single http(s) URL, return it (trimmed) so it can be
+/// fetched as an image. Multi-word or non-URL text is treated as a text box.
+fn url_candidate(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let is_url = (t.starts_with("http://") || t.starts_with("https://"))
+        && !t.chars().any(|c| c.is_whitespace());
+    is_url.then_some(t)
+}
 
 fn decode_color_image(blob: &ImageBlob) -> anyhow::Result<egui::ColorImage> {
     let img = image::load_from_memory(&blob.bytes)?.to_rgba8();

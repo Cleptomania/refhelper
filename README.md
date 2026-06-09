@@ -7,8 +7,12 @@ Built in Rust (2024 edition) with **wgpu** (rendering), **winit** (windowing), a
 
 ## Features
 
-- **Add images** from disk (Insert ▸ Add image…), by **drag-and-drop** from a file
-  browser / web browser, or by **pasting** from the clipboard.
+- **Add images** from disk (Insert ▸ Add image…) or by **pasting** from the
+  clipboard. Paste handles raw image data ("Copy Image"), copied image *files*
+  (`text/uri-list`), and **image URLs** ("Copy Image Address") — a pasted image
+  URL is downloaded in the background and placed on the canvas.
+  (Note: dragging an image directly from a web page isn't supported — the winit
+  windowing layer only exposes file-path drops, and none at all on Wayland.)
 - **Arrange freely** — move items and resize them with corner/edge handles (image
   corners keep their aspect ratio; hold <kbd>Shift</kbd> to toggle).
 - **Text boxes** — add a box, double-click to edit, and style font size / color /

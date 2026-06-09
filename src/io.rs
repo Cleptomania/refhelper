@@ -105,6 +105,40 @@ pub fn clipboard_copy_text(text: &str) -> Result<()> {
     clipboard.set_text(text.to_string()).context("writing text to clipboard")
 }
 
+/// Maximum size we'll download for a pasted image URL.
+const MAX_FETCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Download an image from an http(s) URL (used when an image URL is pasted,
+/// e.g. "Copy Image Address" from a browser). Blocking — call off the UI thread.
+pub fn fetch_image_url(url: &str) -> Result<(ImageBlob, [f32; 2])> {
+    let mut resp = ureq::get(url)
+        .header("User-Agent", "refhelper/0.1 (+image paste)")
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .call()
+        .with_context(|| format!("requesting {url}"))?;
+
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.starts_with("text/") || content_type.contains("html") {
+        return Err(anyhow!("that URL is a web page, not an image"));
+    }
+
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_FETCH_BYTES)
+        .read_to_vec()
+        .context("reading downloaded data")?;
+
+    import_image_bytes(bytes)
+}
+
 /// Write an image blob to a standalone file (export-out).
 pub fn export_image(blob: &ImageBlob, path: &Path) -> Result<()> {
     std::fs::write(path, &blob.bytes).with_context(|| format!("writing {}", path.display()))
@@ -183,6 +217,14 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    #[ignore = "requires network access; run with --ignored"]
+    fn fetch_image_url_downloads_and_decodes() {
+        let (blob, natural) = fetch_image_url("https://httpbin.org/image/png").unwrap();
+        assert_eq!(blob.ext, "png");
+        assert!(natural[0] > 0.0 && natural[1] > 0.0);
     }
 
     #[test]
