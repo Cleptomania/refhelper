@@ -89,7 +89,7 @@ impl Action {
             Delete => plain(Key::Delete),
             Undo => cmd(Key::Z),
             Redo => cmd_shift(Key::Z),
-            ZoomIn => cmd(Key::Plus),
+            ZoomIn => cmd(Key::Equals),
             ZoomOut => cmd(Key::Minus),
             ZoomReset => cmd(Key::Num0),
             SelectAll => cmd(Key::A),
@@ -110,15 +110,6 @@ pub struct Shortcut {
 impl Shortcut {
     pub fn new(command: bool, shift: bool, alt: bool, key: Key) -> Self {
         Self { command, shift, alt, key }
-    }
-
-    /// True if this exact combination was pressed during the current frame.
-    pub fn pressed(&self, input: &egui::InputState) -> bool {
-        let m = &input.modifiers;
-        m.command == self.command
-            && m.shift == self.shift
-            && m.alt == self.alt
-            && input.key_pressed(self.key)
     }
 
     /// Human-readable representation, e.g. "Ctrl+Shift+S".
@@ -160,6 +151,11 @@ impl Default for KeyMap {
 impl KeyMap {
     pub fn get(&self, action: Action) -> Option<Shortcut> {
         self.bindings.iter().find(|(a, _)| *a == action).map(|(_, s)| *s)
+    }
+
+    /// The action bound to an exact key combination, if any.
+    pub fn action_for(&self, shortcut: Shortcut) -> Option<Action> {
+        self.bindings.iter().find(|(_, s)| *s == shortcut).map(|(a, _)| *a)
     }
 
     pub fn set(&mut self, action: Action, shortcut: Shortcut) {

@@ -1,7 +1,7 @@
 //! egui "chrome" around the canvas: menu bar, status bar, inspector side panel,
 //! and the settings dialog (theme + configurable keyboard shortcuts).
 
-use egui::{Color32, Key};
+use egui::Color32;
 
 use crate::config::{Action, Shortcut, Theme};
 use crate::document::ItemKind;
@@ -183,26 +183,7 @@ pub fn settings_window(editor: &mut Editor, ctx: &egui::Context) {
         return;
     }
 
-    // While rebinding, capture the next key chord (Esc cancels).
-    if let Some(action) = editor.rebinding {
-        let captured = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
-        if let Some((key, modifiers)) = captured {
-            if key == Key::Escape {
-                editor.rebinding = None;
-            } else {
-                let shortcut = Shortcut::new(modifiers.command, modifiers.shift, modifiers.alt, key);
-                editor.config.keymap.set(action, shortcut);
-                editor.config.save();
-                editor.rebinding = None;
-            }
-        }
-    }
-
+    // Key capture while rebinding happens at the winit layer (Editor::handle_key).
     let mut open = editor.settings_open;
     egui::Window::new("Settings")
         .open(&mut open)

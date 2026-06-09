@@ -436,23 +436,44 @@ impl Editor {
         }
     }
 
-    /// Read the keymap and fire any action whose shortcut was pressed.
-    fn process_shortcuts(&mut self, ctx: &egui::Context) {
-        // Don't steal typing while a text box or the rebind capture is active.
-        if self.editing.is_some() || self.rebinding.is_some() {
+    // ---- keyboard shortcuts (driven from the winit layer) ----------------
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn is_bare_escape(sc: crate::config::Shortcut) -> bool {
+        sc.key == egui::Key::Escape && !sc.command && !sc.shift && !sc.alt
+    }
+
+    /// Dispatch a raw key combination from the windowing layer.
+    pub fn handle_key(&mut self, sc: crate::config::Shortcut) {
+        // Capturing a new binding in the settings dialog takes priority.
+        if self.rebinding.is_some() {
+            self.capture_rebind(sc);
             return;
         }
-        let mut fired: Vec<Action> = Vec::new();
-        ctx.input(|i| {
-            for (action, shortcut) in &self.config.keymap.bindings {
-                if shortcut.pressed(i) {
-                    fired.push(*action);
-                }
+        // While editing a text box, let egui handle typing/clipboard; only
+        // Escape (commit + stop editing) is intercepted.
+        if self.is_editing() {
+            if Self::is_bare_escape(sc) {
+                self.commit_edit();
             }
-        });
-        for action in fired {
+            return;
+        }
+        if let Some(action) = self.config.keymap.action_for(sc) {
             self.perform(action);
         }
+    }
+
+    fn capture_rebind(&mut self, sc: crate::config::Shortcut) {
+        let Some(action) = self.rebinding else { return };
+        // Escape cancels; anything else becomes the new binding.
+        if !Self::is_bare_escape(sc) {
+            self.config.keymap.set(action, sc);
+            self.config.save();
+        }
+        self.rebinding = None;
     }
 
     // ---- text editing ----------------------------------------------------
@@ -480,7 +501,6 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.sync_textures(&ctx);
-        self.process_shortcuts(&ctx);
 
         crate::ui::menu_bar(self, ui);
         crate::ui::status_bar(self, ui);

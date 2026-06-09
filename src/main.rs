@@ -5,6 +5,7 @@ mod command;
 mod config;
 mod document;
 mod editor;
+mod input;
 mod io;
 mod ui;
 

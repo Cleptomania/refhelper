@@ -85,6 +85,8 @@ struct State {
     /// Last cursor position in egui points, for placing dropped files.
     last_cursor: Pos2,
     last_title: String,
+    /// Current modifier state as (command, shift, alt), kept for shortcuts.
+    mods: (bool, bool, bool),
 }
 
 impl State {
@@ -122,6 +124,7 @@ impl State {
             editor,
             last_cursor: Pos2::new(640.0, 410.0),
             last_title: String::new(),
+            mods: (false, false, false),
         })
     }
 
@@ -266,6 +269,27 @@ impl ApplicationHandler for App {
                 let scale = state.window.scale_factor();
                 state.last_cursor =
                     Pos2::new((position.x / scale) as f32, (position.y / scale) as f32);
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let s = modifiers.state();
+                let command = if cfg!(target_os = "macos") {
+                    s.super_key()
+                } else {
+                    s.control_key()
+                };
+                state.mods = (command, s.shift_key(), s.alt_key());
+            }
+            WindowEvent::KeyboardInput { event: ref key_event, .. } => {
+                if key_event.state.is_pressed() && !key_event.repeat {
+                    if let winit::keyboard::PhysicalKey::Code(code) = key_event.physical_key {
+                        if let Some(key) = crate::input::translate_key(code) {
+                            let (command, shift, alt) = state.mods;
+                            let shortcut = crate::config::Shortcut::new(command, shift, alt, key);
+                            state.editor.handle_key(shortcut);
+                            state.window.request_redraw();
+                        }
+                    }
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 state.editor.dropped_files.push(path);
