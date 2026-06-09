@@ -43,10 +43,49 @@ pub struct ImageMeta {
     pub natural: [f32; 2],
 }
 
+/// A straight arrow defined by two canvas-space endpoints. Unlike images and
+/// text, an arrow's geometry lives in its endpoints, not the item rect — the
+/// rect is kept in sync as a bounding box (for culling / box-select) but the
+/// endpoints are the source of truth, and either can be re-pointed after drawing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrowItem {
+    /// Tail (canvas coords).
+    pub start: [f32; 2],
+    /// Head, where the arrowhead is drawn (canvas coords).
+    pub end: [f32; 2],
+    pub color: [u8; 4],
+    pub thickness: f32,
+}
+
+impl Default for ArrowItem {
+    fn default() -> Self {
+        Self {
+            start: [0.0, 0.0],
+            end: [0.0, 0.0],
+            color: [235, 110, 75, 255],
+            thickness: 3.0,
+        }
+    }
+}
+
+impl ArrowItem {
+    pub fn a(&self) -> Pos2 {
+        Pos2::new(self.start[0], self.start[1])
+    }
+    pub fn b(&self) -> Pos2 {
+        Pos2::new(self.end[0], self.end[1])
+    }
+    /// Axis-aligned bounding box spanning the two endpoints.
+    pub fn bounds(&self) -> Rect {
+        Rect::from_two_pos(self.a(), self.b())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ItemKind {
     Image(ImageMeta),
     Text(TextItem),
+    Arrow(ArrowItem),
 }
 
 /// A single placed object on the canvas. Coordinates are in canvas space.
@@ -67,6 +106,10 @@ impl Item {
 
     pub fn is_image(&self) -> bool {
         matches!(self.kind, ItemKind::Image(_))
+    }
+
+    pub fn is_arrow(&self) -> bool {
+        matches!(self.kind, ItemKind::Arrow(_))
     }
 }
 
@@ -97,11 +140,6 @@ impl Document {
 
     pub fn index_of(&self, id: Uuid) -> Option<usize> {
         self.items.iter().position(|i| i.id == id)
-    }
-
-    /// Top-most item whose rect contains the given canvas point.
-    pub fn hit_test(&self, p: Pos2) -> Option<Uuid> {
-        self.items.iter().rev().find(|i| i.rect().contains(p)).map(|i| i.id)
     }
 }
 

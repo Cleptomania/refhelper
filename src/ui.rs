@@ -6,7 +6,7 @@ use egui::Color32;
 
 use crate::config::{Action, Shortcut, Theme};
 use crate::document::ItemKind;
-use crate::editor::Editor;
+use crate::editor::{Editor, Tool};
 
 /// A menu entry that performs an action and shows its bound shortcut.
 fn action_item(ui: &mut egui::Ui, editor: &mut Editor, action: Action) {
@@ -49,6 +49,7 @@ pub fn menu_bar(editor: &mut Editor, ui: &mut egui::Ui) {
             ui.menu_button("Insert", |ui| {
                 action_item(ui, editor, Action::AddImage);
                 action_item(ui, editor, Action::AddText);
+                action_item(ui, editor, Action::ArrowTool);
             });
 
             ui.menu_button("View", |ui| {
@@ -68,6 +69,15 @@ pub fn menu_bar(editor: &mut Editor, ui: &mut egui::Ui) {
 
             if ui.button("Settings").clicked() {
                 editor.settings_open = true;
+            }
+
+            // Tool toggle: pointer vs. arrow-drawing.
+            ui.separator();
+            if ui.selectable_label(editor.tool == Tool::Select, "Select").clicked() {
+                editor.tool = Tool::Select;
+            }
+            if ui.selectable_label(editor.tool == Tool::Arrow, "Arrow").clicked() {
+                editor.tool = Tool::Arrow;
             }
 
             // Right-aligned quick theme toggle.
@@ -132,6 +142,16 @@ pub fn canvas_context_menu(editor: &mut Editor, response: &egui::Response) {
                     ui.close();
                 }
                 ui.separator();
+                order_menu_items(ui, editor);
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    editor.delete_selection();
+                    ui.close();
+                }
+            });
+        }
+        Some(ItemKind::Arrow(_)) => {
+            response.context_menu(|ui| {
                 order_menu_items(ui, editor);
                 ui.separator();
                 if ui.button("Delete").clicked() {
@@ -209,6 +229,41 @@ pub fn text_style_popup(editor: &mut Editor, ctx: &egui::Context) {
 
     editor.set_selected_text_style(next);
     editor.commit_style_if_idle(ctx);
+}
+
+/// Floating style controls for the selected arrow: color + thickness. Shown
+/// whenever a single arrow is the primary selection.
+pub fn arrow_style_popup(editor: &mut Editor, ctx: &egui::Context) {
+    let Some(anchor) = editor.selected_arrow_anchor() else { return };
+    let Some((color, mut thickness)) = editor.selected_arrow_style() else { return };
+    let mut next_color = color;
+
+    egui::Area::new(egui::Id::new("arrow_style_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(anchor.x, anchor.y + 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    let mut c =
+                        Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        next_color = c.to_array();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Thickness");
+                    ui.add(egui::DragValue::new(&mut thickness).range(1.0..=40.0).speed(0.2));
+                });
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    editor.delete_selection();
+                }
+            });
+        });
+
+    editor.set_selected_arrow_style(next_color, thickness);
+    editor.commit_arrow_style_if_idle(ctx);
 }
 
 pub fn settings_window(editor: &mut Editor, ctx: &egui::Context) {

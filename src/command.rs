@@ -28,6 +28,10 @@ pub enum Command {
         before: (f32, [u8; 4], Option<[u8; 4]>),
         after: (f32, [u8; 4], Option<[u8; 4]>),
     },
+    /// Move or re-point an arrow (its two endpoints), as one undo step.
+    SetArrow { id: Uuid, before: ([f32; 2], [f32; 2]), after: ([f32; 2], [f32; 2]) },
+    /// Change an arrow's style (color / thickness).
+    SetArrowStyle { id: Uuid, before: ([u8; 4], f32), after: ([u8; 4], f32) },
 }
 
 impl Command {
@@ -88,6 +92,24 @@ impl Command {
                         t.font_size = target.0;
                         t.color = target.1;
                         t.background = target.2;
+                    }
+                }
+            }
+            Command::SetArrow { id, before, after } => {
+                let target = if matches!(rect, ApplyDir::Forward) { after } else { before };
+                if let Some(item) = doc.item_mut(*id) {
+                    if let crate::document::ItemKind::Arrow(a) = &mut item.kind {
+                        a.start = target.0;
+                        a.end = target.1;
+                    }
+                }
+            }
+            Command::SetArrowStyle { id, before, after } => {
+                let target = if matches!(rect, ApplyDir::Forward) { after } else { before };
+                if let Some(item) = doc.item_mut(*id) {
+                    if let crate::document::ItemKind::Arrow(a) = &mut item.kind {
+                        a.color = target.0;
+                        a.thickness = target.1;
                     }
                 }
             }
@@ -167,7 +189,7 @@ impl UndoStack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Item, ItemKind, TextItem};
+    use crate::document::{ArrowItem, Item, ItemKind, TextItem};
 
     fn text_item() -> Item {
         Item {
@@ -177,6 +199,51 @@ mod tests {
             w: 10.0,
             h: 10.0,
             kind: ItemKind::Text(TextItem::default()),
+        }
+    }
+
+    fn arrow_item() -> Item {
+        Item {
+            id: uuid::Uuid::new_v4(),
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            kind: ItemKind::Arrow(ArrowItem {
+                start: [0.0, 0.0],
+                end: [10.0, 10.0],
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn set_arrow_undo_redo_restores_endpoints() {
+        let mut doc = Document::default();
+        let mut stack = UndoStack::default();
+        let item = arrow_item();
+        let id = item.id;
+        doc.items.push(item);
+
+        let before = ([0.0, 0.0], [10.0, 10.0]);
+        let after = ([5.0, 6.0], [40.0, 12.0]);
+        // Simulate a live re-point: mutate, then record without re-applying.
+        if let ItemKind::Arrow(a) = &mut doc.item_mut(id).unwrap().kind {
+            a.start = after.0;
+            a.end = after.1;
+        }
+        stack.record(Command::SetArrow { id, before, after });
+
+        stack.undo(&mut doc);
+        match &doc.item(id).unwrap().kind {
+            ItemKind::Arrow(a) => assert_eq!((a.start, a.end), before),
+            _ => panic!("expected arrow"),
+        }
+
+        stack.redo(&mut doc);
+        match &doc.item(id).unwrap().kind {
+            ItemKind::Arrow(a) => assert_eq!((a.start, a.end), after),
+            _ => panic!("expected arrow"),
         }
     }
 

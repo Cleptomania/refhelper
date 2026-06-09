@@ -14,6 +14,7 @@ pub enum Action {
     SaveAs,
     AddImage,
     AddText,
+    ArrowTool,
     Paste,
     Copy,
     Cut,
@@ -29,13 +30,14 @@ pub enum Action {
 
 impl Action {
     /// All actions, in the order shown in the settings dialog.
-    pub const ALL: [Action; 17] = [
+    pub const ALL: [Action; 18] = [
         Action::New,
         Action::Open,
         Action::Save,
         Action::SaveAs,
         Action::AddImage,
         Action::AddText,
+        Action::ArrowTool,
         Action::Paste,
         Action::Copy,
         Action::Cut,
@@ -57,6 +59,7 @@ impl Action {
             Action::SaveAs => "Save as…",
             Action::AddImage => "Add image…",
             Action::AddText => "Add text box",
+            Action::ArrowTool => "Arrow tool",
             Action::Paste => "Paste",
             Action::Copy => "Copy",
             Action::Cut => "Cut",
@@ -83,6 +86,7 @@ impl Action {
             SaveAs => cmd_shift(Key::S),
             AddImage => cmd(Key::I),
             AddText => cmd(Key::T),
+            ArrowTool => plain(Key::A),
             Paste => cmd(Key::V),
             Copy => cmd(Key::C),
             Cut => cmd(Key::X),

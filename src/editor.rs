@@ -12,11 +12,34 @@ use uuid::Uuid;
 use crate::command::Command;
 use crate::command::UndoStack;
 use crate::config::{Action, Config, Theme};
-use crate::document::{Camera, Document, ImageBlob, ImageMeta, Item, ItemKind, TextItem};
+use crate::document::{
+    ArrowItem, Camera, Document, ImageBlob, ImageMeta, Item, ItemKind, TextItem,
+};
 use crate::io::{self, Pasted};
 
 const HANDLE_SIZE: f32 = 9.0;
 const MIN_ITEM_SIZE: f32 = 16.0;
+/// Shortest arrow (in canvas units) that a draw-drag will commit; shorter drags
+/// are treated as a stray click and discarded.
+const MIN_ARROW_LEN: f32 = 6.0;
+
+/// The active canvas tool. `Select` is the default pointer (select/move/resize);
+/// `Arrow` turns a primary drag into a freshly drawn arrow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Arrow,
+}
+
+/// Which end of an arrow a re-point drag is grabbing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowEnd {
+    Start,
+    End,
+}
+
+/// (start, end) endpoint snapshot of an arrow, in canvas coords.
+type ArrowGeom = ([f32; 2], [f32; 2]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handle {
@@ -81,13 +104,20 @@ type RectStart = (Uuid, [f32; 4]);
 enum Drag {
     None,
     Panning,
-    /// Moving every selected item by the same delta.
-    Moving { start: Vec<RectStart> },
+    /// Moving every selected item by the same delta. Rect items and arrows are
+    /// snapshotted separately so the gesture can record the right undo command
+    /// for each (a `Transform` rect vs. a `SetArrow` endpoint move).
+    Moving { rects: Vec<RectStart>, arrows: Vec<(Uuid, ArrowGeom)> },
     /// Resizing the selection by scaling every item about the group bounds.
     Resizing { handle: Handle, group: Rect, start: Vec<RectStart> },
     /// Alt-drag rubber-band box selection (screen space). `additive` keeps the
     /// prior selection (Shift held) instead of replacing it.
     BoxSelect { origin: Pos2, current: Pos2, additive: bool },
+    /// Drawing a brand-new arrow with the Arrow tool (canvas-space endpoints).
+    DrawingArrow { start: Pos2, current: Pos2 },
+    /// Re-pointing one end of an existing arrow. `before` is its geometry at the
+    /// start of the gesture, captured for a single undo step.
+    RepointArrow { id: Uuid, end: ArrowEnd, before: ArrowGeom },
 }
 
 struct EditState {
@@ -115,6 +145,8 @@ pub struct Editor {
     /// Selected item ids in click order; the last is the "primary" used for
     /// single-item operations (copy/export/text style).
     pub selection: Vec<Uuid>,
+    /// Active canvas tool (pointer vs. arrow-drawing).
+    pub tool: Tool,
     drag: Drag,
     editing: Option<EditState>,
 
@@ -133,6 +165,8 @@ pub struct Editor {
     /// Snapshot of a text item's style at the start of an edit session, so a
     /// continuous slider/color drag collapses into a single undo step.
     style_anchor: Option<(Uuid, TextStyle)>,
+    /// Same idea for an arrow's (color, thickness) while dragging the style popup.
+    arrow_style_anchor: Option<(Uuid, ([u8; 4], f32))>,
 
     // --- external drag-and-drop, fed from the windowing layer ---
     pub dropped_files: Vec<PathBuf>,
@@ -153,6 +187,7 @@ impl Editor {
             undo: UndoStack::default(),
             config,
             selection: Vec::new(),
+            tool: Tool::Select,
             drag: Drag::None,
             editing: None,
             textures: HashMap::new(),
@@ -162,6 +197,7 @@ impl Editor {
             settings_open: false,
             rebinding: None,
             style_anchor: None,
+            arrow_style_anchor: None,
             dropped_files: Vec::new(),
             status: None,
             fetch_tx,
@@ -267,6 +303,43 @@ impl Editor {
         self.editing =
             Some(EditState { id, buffer: String::new(), original: String::new(), fresh: true });
         self.mark_dirty();
+    }
+
+    /// Add a freshly drawn arrow spanning two canvas-space points and select it.
+    fn add_arrow(&mut self, start: Pos2, end: Pos2) {
+        let arrow = ArrowItem {
+            start: [start.x, start.y],
+            end: [end.x, end.y],
+            ..Default::default()
+        };
+        let bounds = arrow.bounds();
+        let id = Uuid::new_v4();
+        let item = Item {
+            id,
+            x: bounds.min.x,
+            y: bounds.min.y,
+            w: bounds.width(),
+            h: bounds.height(),
+            kind: ItemKind::Arrow(arrow),
+        };
+        let index = self.doc.items.len();
+        self.undo.execute(&mut self.doc, Command::Add { index, item, blob: None });
+        self.select_only(id);
+        self.mark_dirty();
+    }
+
+    /// Keep an arrow's bounding rect in sync with its endpoints (used for
+    /// culling and box-select, which read `Item::rect`).
+    fn sync_arrow_bounds(&mut self) {
+        for item in &mut self.doc.items {
+            if let ItemKind::Arrow(a) = &item.kind {
+                let b = a.bounds();
+                item.x = b.min.x;
+                item.y = b.min.y;
+                item.w = b.width();
+                item.h = b.height();
+            }
+        }
     }
 
     // ---- selection model -------------------------------------------------
@@ -451,6 +524,9 @@ impl Editor {
                 let _ = io::clipboard_copy_text(&t.text);
                 self.status = Some("Copied text to clipboard".into());
             }
+            ItemKind::Arrow(_) => {
+                self.status = Some("Arrows can't be copied to the clipboard".into());
+            }
         }
     }
 
@@ -569,6 +645,7 @@ impl Editor {
                 let at = self.view_center_canvas();
                 self.add_text(at);
             }
+            Action::ArrowTool => self.toggle_arrow_tool(),
             Action::Paste => self.paste(),
             Action::Copy => self.copy_selection(),
             Action::Cut => self.cut_selection(),
@@ -599,9 +676,27 @@ impl Editor {
             }
             Action::Deselect => {
                 self.commit_edit();
-                self.selection.clear();
+                // Escape first drops back to the pointer tool; only once we're in
+                // Select does it clear the selection.
+                if self.tool != Tool::Select {
+                    self.tool = Tool::Select;
+                } else {
+                    self.selection.clear();
+                }
             }
         }
+    }
+
+    /// Flip between the pointer and arrow-drawing tools.
+    pub fn toggle_arrow_tool(&mut self) {
+        self.tool = match self.tool {
+            Tool::Arrow => Tool::Select,
+            Tool::Select => Tool::Arrow,
+        };
+        self.status = Some(match self.tool {
+            Tool::Arrow => "Arrow tool: drag to draw".into(),
+            Tool::Select => "Select tool".into(),
+        });
     }
 
     // ---- keyboard shortcuts (driven from the winit layer) ----------------
@@ -669,6 +764,7 @@ impl Editor {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
         self.sync_textures(&ctx);
+        self.sync_arrow_bounds();
         self.poll_fetches(&ctx);
 
         crate::ui::menu_bar(self, ui);
@@ -690,6 +786,8 @@ impl Editor {
 
         // Floating style controls that hover next to a text box while editing.
         crate::ui::text_style_popup(self, &ctx);
+        // …and next to a selected arrow.
+        crate::ui::arrow_style_popup(self, &ctx);
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -711,6 +809,47 @@ impl Editor {
         })
     }
 
+    /// Top-most item under a screen point. Arrows pick by distance to their drawn
+    /// segment (so the thin line is grabbable without its whole bounding box
+    /// stealing clicks); everything else picks by rect.
+    fn hit_test(&self, screen: Pos2) -> Option<Uuid> {
+        for item in self.doc.items.iter().rev() {
+            match &item.kind {
+                ItemKind::Arrow(a) => {
+                    let p0 = self.camera.canvas_to_screen(a.a());
+                    let p1 = self.camera.canvas_to_screen(a.b());
+                    let tol = (a.thickness * self.camera.zoom * 0.5).max(HANDLE_SIZE * 0.5);
+                    if dist_point_segment(screen, p0, p1) <= tol {
+                        return Some(item.id);
+                    }
+                }
+                _ => {
+                    if item.rect().contains(self.camera.screen_to_canvas(screen)) {
+                        return Some(item.id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// If a screen point is over an endpoint handle of a selected arrow, return
+    /// which arrow and which end — so a drag re-points it instead of moving it.
+    fn arrow_handle_under(&self, screen: Pos2) -> Option<(Uuid, ArrowEnd)> {
+        let r = HANDLE_SIZE; // generous half-extent for easy grabbing
+        for id in self.selection.iter().rev() {
+            let Some(item) = self.doc.item(*id) else { continue };
+            let ItemKind::Arrow(a) = &item.kind else { continue };
+            for (pt, end) in [(a.a(), ArrowEnd::Start), (a.b(), ArrowEnd::End)] {
+                let s = self.camera.canvas_to_screen(pt);
+                if Rect::from_center_size(s, Vec2::splat(r * 2.0)).contains(screen) {
+                    return Some((*id, end));
+                }
+            }
+        }
+        None
+    }
+
     fn canvas_interaction(&mut self, _ui: &egui::Ui, rect: Rect, response: &egui::Response) {
         // Zoom with the scroll wheel, anchored at the cursor.
         if response.hovered() {
@@ -730,9 +869,18 @@ impl Editor {
         if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = response.interact_pointer_pos() {
                 let mods = response.ctx.input(|i| i.modifiers);
-                if mods.alt {
+                if self.tool == Tool::Arrow {
+                    // The arrow tool turns any primary drag into a new arrow.
+                    self.commit_edit();
+                    let c = self.camera.screen_to_canvas(p);
+                    self.drag = Drag::DrawingArrow { start: c, current: c };
+                } else if mods.alt {
                     // Alt-drag rubber-bands a box selection; Shift extends.
                     self.drag = Drag::BoxSelect { origin: p, current: p, additive: mods.shift };
+                } else if let Some((id, end)) = self.arrow_handle_under(p) {
+                    // Grabbing an endpoint handle re-points that end of the arrow.
+                    let before = self.arrow_geom(id).unwrap_or_default();
+                    self.drag = Drag::RepointArrow { id, end, before };
                 } else if let Some(handle) = self.handle_under(p) {
                     self.drag = Drag::Resizing {
                         handle,
@@ -740,8 +888,7 @@ impl Editor {
                         start: self.rect_snapshot(),
                     };
                 } else {
-                    let canvas_p = self.camera.screen_to_canvas(p);
-                    match self.doc.hit_test(canvas_p) {
+                    match self.hit_test(p) {
                         Some(id) => {
                             if self.editing.as_ref().is_some_and(|e| e.id != id) {
                                 self.commit_edit();
@@ -751,7 +898,10 @@ impl Editor {
                             if !self.is_selected(id) {
                                 self.select_only(id);
                             }
-                            self.drag = Drag::Moving { start: self.rect_snapshot() };
+                            self.drag = Drag::Moving {
+                                rects: self.rect_snapshot(),
+                                arrows: self.arrow_snapshot(),
+                            };
                         }
                         None => {
                             // Keep the selection when a modifier is held, so
@@ -769,12 +919,8 @@ impl Editor {
 
         if response.dragged_by(egui::PointerButton::Primary) {
             let delta = response.drag_delta();
-            // Track the rubber-band endpoint (needs a mutable borrow of the state).
-            if let Drag::BoxSelect { current, .. } = &mut self.drag {
-                if let Some(p) = response.interact_pointer_pos() {
-                    *current = p;
-                }
-            }
+            let pointer = response.interact_pointer_pos();
+            let shift = response.ctx.input(|i| i.modifiers.shift);
             match &self.drag {
                 Drag::Panning => self.camera.offset += delta,
                 Drag::Moving { .. } => {
@@ -783,34 +929,66 @@ impl Editor {
                         if let Some(item) = self.doc.item_mut(id) {
                             item.x += world_delta.x;
                             item.y += world_delta.y;
+                            // Arrows carry their geometry in their endpoints, so
+                            // translate those too (the rect above is just a cache).
+                            if let ItemKind::Arrow(a) = &mut item.kind {
+                                a.start[0] += world_delta.x;
+                                a.start[1] += world_delta.y;
+                                a.end[0] += world_delta.x;
+                                a.end[1] += world_delta.y;
+                            }
                         }
                     }
                 }
                 Drag::Resizing { handle, group, start } => {
                     let (handle, group, start) = (*handle, *group, start.clone());
-                    if let Some(p) = response.interact_pointer_pos() {
+                    if let Some(p) = pointer {
                         let c = self.camera.screen_to_canvas(p);
-                        let shift = response.ctx.input(|i| i.modifiers.shift);
                         self.apply_group_resize(handle, group, &start, c, shift);
                     }
                 }
-                Drag::BoxSelect { .. } | Drag::None => {}
+                Drag::BoxSelect { .. } => {
+                    if let (Some(p), Drag::BoxSelect { current, .. }) = (pointer, &mut self.drag) {
+                        *current = p;
+                    }
+                }
+                Drag::DrawingArrow { start, .. } => {
+                    let start = *start;
+                    if let Some(p) = pointer {
+                        let mut c = self.camera.screen_to_canvas(p);
+                        if shift {
+                            c = snap_to_45(start, c);
+                        }
+                        if let Drag::DrawingArrow { current, .. } = &mut self.drag {
+                            *current = c;
+                        }
+                    }
+                }
+                Drag::RepointArrow { id, end, .. } => {
+                    let (id, end) = (*id, *end);
+                    if let Some(p) = pointer {
+                        let c = self.camera.screen_to_canvas(p);
+                        self.set_arrow_end(id, end, c, shift);
+                    }
+                }
+                Drag::None => {}
             }
         }
 
         if response.drag_stopped() {
             match std::mem::replace(&mut self.drag, Drag::None) {
-                Drag::Moving { start } | Drag::Resizing { start, .. } => {
+                Drag::Moving { rects, arrows } => {
                     // Collapse the whole gesture into one undo step covering every
-                    // item that actually moved or resized.
-                    let cmds: Vec<Command> = start
-                        .into_iter()
-                        .filter_map(|(id, before)| {
-                            let item = self.doc.item(id)?;
-                            let after = [item.x, item.y, item.w, item.h];
-                            (after != before).then_some(Command::Transform { id, before, after })
-                        })
-                        .collect();
+                    // rect item and arrow that actually moved.
+                    let mut cmds = self.rect_transforms(rects);
+                    cmds.extend(self.arrow_moves(arrows));
+                    if !cmds.is_empty() {
+                        self.undo.record(batch(cmds));
+                        self.mark_dirty();
+                    }
+                }
+                Drag::Resizing { start, .. } => {
+                    let cmds = self.rect_transforms(start);
                     if !cmds.is_empty() {
                         self.undo.record(batch(cmds));
                         self.mark_dirty();
@@ -819,19 +997,33 @@ impl Editor {
                 Drag::BoxSelect { origin, current, additive } => {
                     self.apply_box_select(origin, current, additive);
                 }
-                _ => {}
+                Drag::DrawingArrow { start, current } => {
+                    // Discard a stray click that didn't travel far enough to be an arrow.
+                    if (current - start).length() >= MIN_ARROW_LEN {
+                        self.add_arrow(start, current);
+                    }
+                    // Stay in the Arrow tool so several arrows can be drawn in a row.
+                }
+                Drag::RepointArrow { id, before, .. } => {
+                    if let Some(after) = self.arrow_geom(id) {
+                        if after != before {
+                            self.undo.record(Command::SetArrow { id, before, after });
+                            self.mark_dirty();
+                        }
+                    }
+                }
+                Drag::Panning | Drag::None => {}
             }
         }
 
         // A plain click (no drag) selects the item under the cursor. Shift-click
         // adds to the selection, Ctrl/Cmd-click removes from it, and a plain click
         // on empty canvas clears it.
-        if response.clicked() {
+        if response.clicked() && self.tool == Tool::Select {
             if let Some(p) = response.interact_pointer_pos() {
                 if self.handle_under(p).is_none() {
                     let mods = response.ctx.input(|i| i.modifiers);
-                    let canvas_p = self.camera.screen_to_canvas(p);
-                    match self.doc.hit_test(canvas_p) {
+                    match self.hit_test(p) {
                         Some(id) => {
                             if self.editing.as_ref().is_some_and(|e| e.id != id) {
                                 self.commit_edit();
@@ -862,8 +1054,7 @@ impl Editor {
         // selection keeps the group, so the menu can act on all of them.
         if response.secondary_clicked() {
             if let Some(p) = response.interact_pointer_pos() {
-                let canvas_p = self.camera.screen_to_canvas(p);
-                let hit = self.doc.hit_test(canvas_p);
+                let hit = self.hit_test(p);
                 if hit != self.editing.as_ref().map(|e| e.id) {
                     self.commit_edit();
                 }
@@ -876,10 +1067,9 @@ impl Editor {
         }
 
         // Double-click a text item to edit it.
-        if response.double_clicked() {
+        if response.double_clicked() && self.tool == Tool::Select {
             if let Some(p) = response.interact_pointer_pos() {
-                let canvas_p = self.camera.screen_to_canvas(p);
-                if let Some(id) = self.doc.hit_test(canvas_p) {
+                if let Some(id) = self.hit_test(p) {
                     let already = self.editing.as_ref().is_some_and(|e| e.id == id);
                     let text = match self.doc.item(id) {
                         Some(item) => match &item.kind {
@@ -905,11 +1095,68 @@ impl Editor {
         let _ = rect;
     }
 
-    /// Snapshot every selected item's rect at the start of a drag.
+    /// Snapshot every selected rect item's rect at the start of a drag. Arrows are
+    /// excluded — their move is captured by `arrow_snapshot` instead.
     fn rect_snapshot(&self) -> Vec<RectStart> {
         self.selection
             .iter()
-            .filter_map(|id| self.doc.item(*id).map(|i| (*id, [i.x, i.y, i.w, i.h])))
+            .filter_map(|id| self.doc.item(*id))
+            .filter(|i| !i.is_arrow())
+            .map(|i| (i.id, [i.x, i.y, i.w, i.h]))
+            .collect()
+    }
+
+    /// Snapshot every selected arrow's endpoints at the start of a drag.
+    fn arrow_snapshot(&self) -> Vec<(Uuid, ArrowGeom)> {
+        self.selection.iter().filter_map(|id| self.arrow_geom(*id).map(|g| (*id, g))).collect()
+    }
+
+    /// Current (start, end) endpoints of an arrow, if `id` is an arrow.
+    fn arrow_geom(&self, id: Uuid) -> Option<ArrowGeom> {
+        match &self.doc.item(id)?.kind {
+            ItemKind::Arrow(a) => Some((a.start, a.end)),
+            _ => None,
+        }
+    }
+
+    /// Re-point one end of an arrow to a canvas point. With `lock_angle`, snap to
+    /// 45° increments about the opposite (fixed) endpoint.
+    fn set_arrow_end(&mut self, id: Uuid, end: ArrowEnd, mut c: Pos2, lock_angle: bool) {
+        let Some(item) = self.doc.item_mut(id) else { return };
+        let ItemKind::Arrow(a) = &mut item.kind else { return };
+        if lock_angle {
+            let anchor = match end {
+                ArrowEnd::Start => a.b(),
+                ArrowEnd::End => a.a(),
+            };
+            c = snap_to_45(anchor, c);
+        }
+        match end {
+            ArrowEnd::Start => a.start = [c.x, c.y],
+            ArrowEnd::End => a.end = [c.x, c.y],
+        }
+    }
+
+    /// Build `Transform` commands for the rect items that actually moved/resized.
+    fn rect_transforms(&self, start: Vec<RectStart>) -> Vec<Command> {
+        start
+            .into_iter()
+            .filter_map(|(id, before)| {
+                let item = self.doc.item(id)?;
+                let after = [item.x, item.y, item.w, item.h];
+                (after != before).then_some(Command::Transform { id, before, after })
+            })
+            .collect()
+    }
+
+    /// Build `SetArrow` commands for the arrows that actually moved.
+    fn arrow_moves(&self, start: Vec<(Uuid, ArrowGeom)>) -> Vec<Command> {
+        start
+            .into_iter()
+            .filter_map(|(id, before)| {
+                let after = self.arrow_geom(id)?;
+                (after != before).then_some(Command::SetArrow { id, before, after })
+            })
             .collect()
     }
 
@@ -1063,18 +1310,46 @@ impl Editor {
                         painter.galley(screen.min, galley, color);
                     }
                 }
+                ItemKind::Arrow(a) => {
+                    let p0 = self.camera.canvas_to_screen(a.a());
+                    let p1 = self.camera.canvas_to_screen(a.b());
+                    let color =
+                        Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], a.color[3]);
+                    draw_arrow(&painter, p0, p1, (a.thickness * zoom).max(0.5), color);
+                }
             }
         }
 
-        // Selection outline around every selected item.
+        // Selection outline around every selected rect item. Arrows show endpoint
+        // handles instead (drawn below), so their bounding box isn't outlined.
         let accent = ui.visuals().selection.bg_fill;
         for id in &self.selection {
             if let Some(item) = self.doc.item(*id) {
+                if item.is_arrow() {
+                    continue;
+                }
                 let screen = self.camera.rect_to_screen(item.rect());
                 painter.rect_stroke(
                     screen,
                     0.0,
                     Stroke::new(1.5, accent),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+
+        // Endpoint handles for selected arrows, so either end can be re-pointed.
+        for id in &self.selection {
+            let Some(item) = self.doc.item(*id) else { continue };
+            let ItemKind::Arrow(a) = &item.kind else { continue };
+            for pt in [a.a(), a.b()] {
+                let s = self.camera.canvas_to_screen(pt);
+                let hr = Rect::from_center_size(s, Vec2::splat(HANDLE_SIZE));
+                painter.rect_filled(hr, 1.0, accent);
+                painter.rect_stroke(
+                    hr,
+                    1.0,
+                    Stroke::new(1.0, Color32::WHITE),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -1112,6 +1387,17 @@ impl Editor {
             let r = Rect::from_two_pos(*origin, *current);
             painter.rect_filled(r, 0.0, accent.gamma_multiply(0.1));
             painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        }
+
+        // Live preview of an arrow being drawn with the Arrow tool.
+        if let Drag::DrawingArrow { start, current } = &self.drag {
+            let p0 = self.camera.canvas_to_screen(*start);
+            let p1 = self.camera.canvas_to_screen(*current);
+            let preview = ArrowItem::default();
+            let color = Color32::from_rgba_unmultiplied(
+                preview.color[0], preview.color[1], preview.color[2], preview.color[3],
+            );
+            draw_arrow(&painter, p0, p1, (preview.thickness * zoom).max(0.5), color);
         }
 
         // Inline text editor overlaid on the item being edited.
@@ -1202,6 +1488,65 @@ impl Editor {
             self.undo.record(Command::SetTextStyle { id, before, after });
         }
     }
+
+    // ---- arrow-style helpers (used by the chrome in ui.rs) ---------------
+
+    /// Screen position to anchor the arrow style popup (the arrow's mid-point).
+    pub fn selected_arrow_anchor(&self) -> Option<Pos2> {
+        let id = self.primary()?;
+        match &self.doc.item(id)?.kind {
+            ItemKind::Arrow(a) => {
+                let mid = a.bounds().center();
+                Some(self.camera.canvas_to_screen(Pos2::new(mid.x, a.bounds().max.y)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Current (color, thickness) of the selected arrow, if any.
+    pub fn selected_arrow_style(&self) -> Option<([u8; 4], f32)> {
+        let id = self.primary()?;
+        match &self.doc.item(id)?.kind {
+            ItemKind::Arrow(a) => Some((a.color, a.thickness)),
+            _ => None,
+        }
+    }
+
+    /// Apply an arrow style change live, anchoring the pre-edit value so a
+    /// continuous drag in the popup collapses into a single undo step.
+    pub fn set_selected_arrow_style(&mut self, color: [u8; 4], thickness: f32) {
+        let Some(id) = self.primary() else { return };
+        let Some(item) = self.doc.item_mut(id) else { return };
+        let ItemKind::Arrow(a) = &mut item.kind else { return };
+        if (a.color, a.thickness) == (color, thickness) {
+            return;
+        }
+        if self.arrow_style_anchor.is_none() {
+            self.arrow_style_anchor = Some((id, (a.color, a.thickness)));
+        }
+        a.color = color;
+        a.thickness = thickness;
+        self.dirty = true;
+    }
+
+    /// Once the pointer is released, fold the live arrow-style edits into one command.
+    pub fn commit_arrow_style_if_idle(&mut self, ctx: &egui::Context) {
+        let Some((id, before)) = self.arrow_style_anchor else { return };
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.arrow_style_anchor = None;
+        let after = match self.doc.item(id) {
+            Some(item) => match &item.kind {
+                ItemKind::Arrow(a) => (a.color, a.thickness),
+                _ => return,
+            },
+            None => return,
+        };
+        if before != after {
+            self.undo.record(Command::SetArrowStyle { id, before, after });
+        }
+    }
 }
 
 /// Wrap several commands as one undo step, unwrapping the single-command case so
@@ -1227,4 +1572,53 @@ fn decode_color_image(blob: &ImageBlob) -> anyhow::Result<egui::ColorImage> {
     let img = image::load_from_memory(&blob.bytes)?.to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+/// Snap `p` onto the nearest 45° ray from `anchor`, preserving its distance.
+fn snap_to_45(anchor: Pos2, p: Pos2) -> Pos2 {
+    let v = p - anchor;
+    let len = v.length();
+    if len < f32::EPSILON {
+        return p;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (v.y.atan2(v.x) / step).round() * step;
+    anchor + Vec2::angled(angle) * len
+}
+
+/// Shortest distance from point `p` to the segment `a`–`b` (all screen space).
+fn dist_point_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < f32::EPSILON {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// Draw an arrow shaft `a`→`b` with a filled triangular head at `b`.
+/// `width` and the head are already in screen pixels.
+fn draw_arrow(painter: &egui::Painter, a: Pos2, b: Pos2, width: f32, color: Color32) {
+    let dir = b - a;
+    let len = dir.length();
+    let stroke = Stroke::new(width, color);
+    if len < f32::EPSILON {
+        // Degenerate arrow (start == end): draw a dot so it's still visible/selectable.
+        painter.circle_filled(a, width.max(1.0), color);
+        return;
+    }
+    let unit = dir / len;
+    // Head scales with thickness but stays usable for thin arrows.
+    let head_len = (width * 3.5).max(10.0).min(len);
+    let head_w = head_len * 0.6;
+    let base = b - unit * head_len;
+    let perp = Vec2::new(-unit.y, unit.x) * head_w;
+    // Shaft stops at the base of the head so the line doesn't poke through the tip.
+    painter.line_segment([a, base], stroke);
+    painter.add(egui::Shape::convex_polygon(
+        vec![b, base + perp, base - perp],
+        color,
+        Stroke::NONE,
+    ));
 }
