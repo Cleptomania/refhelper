@@ -44,16 +44,45 @@ fn rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<(ImageBlob, [f32;
     Ok((ImageBlob { bytes: out.into_inner(), ext: "png".into() }, [width as f32, height as f32]))
 }
 
-/// Read whatever is on the clipboard, preferring an image over text.
+/// Does this path look like an image we can import?
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tiff" | "tif" | "ico" | "tga"
+                | "avif" | "qoi"
+        )
+    )
+}
+
+/// Read whatever is on the clipboard, preferring images over text.
+///
+/// Order: raw image data (e.g. "copy image" in a browser) → a copied image
+/// *file* (file managers put a `text/uri-list` on the clipboard) → plain text.
 pub fn clipboard_paste() -> Result<Pasted> {
     let mut clipboard = arboard::Clipboard::new().context("opening clipboard")?;
+
     if let Ok(img) = clipboard.get_image() {
         let (blob, natural) = rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
         return Ok(Pasted::Image { blob, natural });
     }
+
+    if let Ok(paths) = clipboard.get().file_list() {
+        for path in &paths {
+            if is_image_path(path) {
+                if let Ok((blob, natural)) = import_image_path(path) {
+                    return Ok(Pasted::Image { blob, natural });
+                }
+            }
+        }
+    }
+
     match clipboard.get_text() {
         Ok(text) if !text.is_empty() => Ok(Pasted::Text(text)),
-        _ => Err(anyhow!("clipboard has no image or text")),
+        _ => Err(anyhow!("clipboard has no image, image file, or text")),
     }
 }
 

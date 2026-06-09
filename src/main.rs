@@ -12,7 +12,12 @@ use anyhow::Result;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // egui-winit logs an ERROR every time it probes the clipboard for text on a
+    // paste with no text available (common on Wayland); silence that noise.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,egui_winit::clipboard=off"),
+    )
+    .init();
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);

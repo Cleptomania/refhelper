@@ -13,11 +13,12 @@ egui = { version = "0.34.3", features = ["serde"] }
 egui-wgpu = "0.34.3"
 egui-winit = "0.34.3"
 
-# Image decode/encode
-image = "0.25.10"
+# Image decode/encode (avif-native enables AVIF decoding via system dav1d)
+image = { version = "0.25.10", features = ["avif-native"] }
 
-# Clipboard (image + text), native file dialogs
-arboard = "3.6.1"
+# Clipboard (image + text + file lists). wayland-data-control makes arboard use
+# the native Wayland clipboard (and read text/uri-list) instead of only X11.
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 rfd = "0.17.2"
 
 # Serialization + save bundle

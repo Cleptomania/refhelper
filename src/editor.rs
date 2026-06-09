@@ -313,7 +313,7 @@ impl Editor {
 
     fn open_image_dialog(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "avif"])
             .pick_files()
         {
             let at = self.view_center_canvas();
